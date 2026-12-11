@@ -9,7 +9,7 @@
 parkinglot:
   lot_id: gatf_main
   name: "GATF Parking Lot"
-  capacity: 100                    # synced to the DB on every Vercel deploy
+  capacity: 80                     # synced to the DB on every Vercel deploy
   timezone: "America/New_York"
 
 cameras:
