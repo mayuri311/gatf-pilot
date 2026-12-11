@@ -74,6 +74,16 @@ stop_pidfile() {
 
 # --- 1. stop the pipeline, then any standalone recorders (EOS -> moov written) --
 # run_pipeline.sh stops its producers/clipper/uploader too, which also hold the drive.
+# Under systemd (deploy/jetson/install.sh) stop it through the unit: systemctl waits
+# for the whole ordered shutdown (up to TimeoutStopSec=300), longer than the 60 s below.
+if command -v systemctl >/dev/null && systemctl is-active --quiet gatf-pipeline 2>/dev/null; then
+    echo "Stopping the gatf-pipeline service (graceful, up to 5 min)..."
+    if ! sudo systemctl stop gatf-pipeline; then
+        echo "ERROR: could not stop gatf-pipeline. Investigate before unplugging." >&2
+        exit 1
+    fi
+    echo "gatf-pipeline stopped. Start it again with: sudo systemctl start gatf-pipeline"
+fi
 shopt -s nullglob
 [[ -f "$GATF/logs/pipeline.pid" ]] && stop_pidfile "$GATF/logs/pipeline.pid" 60
 PIDFILES=("$GATF"/logs/recorder-*.pid "$GATF"/logs/recorder.pid)

@@ -16,6 +16,15 @@ failures back off exponentially (5 s -> 5 min) and reset on the next success.
 Rejected tracks (<camera_id>_rejected/) are local-only by design and never
 uploaded.
 
+A broken folder must not block the queue: uploads go oldest first, so one folder
+that always fails would hold back everything behind it forever. Folders that
+can't be uploaded are moved to <camera_id>_failed/ with an upload_error.json:
+  - at once, when event.json is unreadable or the image it names is missing;
+  - after MAX_FOLDER_STRIKES failures, where a strike is a failure followed by a
+    successful upload of the NEXT folder. Two failures in a row mean the network
+    or API is down, so nothing is struck and the uploader backs off instead.
+Nothing is deleted; a moved folder can be put back to retry it.
+
 State for sysmetrics.py: <state-dir>/uploader.json (backlog, oldest pending
 age, last success/error, bytes sent, whether it's currently CPU-gated).
 
@@ -44,6 +53,9 @@ from scripts.contract_v2 import UPLOADED_MARKER  # noqa: E402
 BACKOFF_MIN_S = 5
 BACKOFF_MAX_S = 300
 CPU_GATE_WAIT_S = 10
+MAX_FOLDER_STRIKES = 5
+FAILED_SUFFIX = "_failed"
+ERROR_FILE = "upload_error.json"
 
 
 def pending_folders(spool):
@@ -54,7 +66,7 @@ def pending_folders(spool):
         return []
     out = []
     for camera_dir in spool.iterdir():
-        if not camera_dir.is_dir() or camera_dir.name.endswith("_rejected"):
+        if not camera_dir.is_dir() or camera_dir.name.endswith(("_rejected", FAILED_SUFFIX)):
             continue
         for event_dir in camera_dir.iterdir():
             if (event_dir.is_dir() and (event_dir / "event.json").exists()
@@ -67,6 +79,41 @@ def folder_bytes(event_dir):
     return sum(f.stat().st_size for f in Path(event_dir).iterdir() if f.is_file())
 
 
+def folder_problem(event_dir):
+    """Why this folder can never upload as it stands, or None. Only checks that
+    need no network - anything else is left to the upload attempt."""
+    event_dir = Path(event_dir)
+    try:
+        payload = json.loads((event_dir / "event.json").read_text())
+    except (OSError, ValueError) as e:
+        return f"unreadable event.json: {type(e).__name__}: {e}"
+    if not isinstance(payload, dict):
+        return "event.json is not a JSON object"
+    image = payload.get("image_filename")
+    if not image or not (event_dir / image).is_file():
+        return f"image {image!r} named in event.json is missing"
+    return None
+
+
+def quarantine(event_dir, reason, strikes=0):
+    """Move a folder that can't upload to <spool>/<camera_id>_failed/, with the
+    reason beside it. Returns the new path."""
+    event_dir = Path(event_dir)
+    dest_root = event_dir.parent.parent / (event_dir.parent.name + FAILED_SUFFIX)
+    dest_root.mkdir(parents=True, exist_ok=True)
+    dest = dest_root / event_dir.name
+    if dest.exists():  # same name moved before: keep both
+        dest = dest_root / f"{event_dir.name}.{int(time.time())}"
+    os.replace(event_dir, dest)
+    (dest / ERROR_FILE).write_text(json.dumps({
+        "reason": reason,
+        "strikes": strikes,
+        "moved_utc": datetime.now(timezone.utc).isoformat(),
+        "from": str(event_dir),
+    }, indent=2) + "\n")
+    return dest
+
+
 def cpu_busy(max_cpu):
     """(busy, cpu_percent). Samples over 1 s so a single spike doesn't gate."""
     import psutil
@@ -76,7 +123,7 @@ def cpu_busy(max_cpu):
 
 class SpoolUploader:
     def __init__(self, spool, state_dir, max_cpu=85.0, upload_fn=None, busy_fn=None,
-                 sleep=time.sleep):
+                 sleep=time.sleep, max_strikes=MAX_FOLDER_STRIKES):
         self.spool = Path(spool)
         self.state_path = Path(state_dir) / "uploader.json"
         self.max_cpu = max_cpu
@@ -91,7 +138,10 @@ class SpoolUploader:
         # folders upload_event() declined (not contract v2): it leaves no marker,
         # so remember them rather than re-trying and re-logging every pass
         self.skipped = set()
-        self.state = {"uploaded": 0, "failed": 0, "bytes_sent": 0, "gated": False,
+        self.max_strikes = max_strikes
+        self.strikes = {}      # folder -> failures that were followed by a success
+        self.state = {"uploaded": 0, "failed": 0, "quarantined": 0, "last_quarantined": None,
+                      "bytes_sent": 0, "gated": False,
                       "cpu_pct": None, "last_success_utc": None, "last_error": None,
                       "last_error_utc": None, "backoff_s": 0}
 
@@ -110,14 +160,45 @@ class SpoolUploader:
         tmp.write_text(json.dumps(self.state) + "\n")
         os.replace(tmp, self.state_path)
 
+    def _quarantine(self, event_dir, reason):
+        strikes = self.strikes.pop(event_dir, 0)
+        try:
+            dest = quarantine(event_dir, reason, strikes)
+        except OSError as e:  # e.g. folder already gone - nothing left to block
+            print(f"[upload] could not move {event_dir.name} aside: {e}")
+            self.skipped.add(event_dir)
+            return
+        self.state["quarantined"] += 1
+        self.state["last_quarantined"] = f"{dest.parent.name}/{dest.name}: {reason}"[:300]
+        print(f"[upload] gave up on {event_dir.parent.name}/{event_dir.name} -> {dest.parent.name}/ ({reason})")
+
+    def _strike(self, event_dir, error):
+        n = self.strikes.get(event_dir, 0) + 1
+        self.strikes[event_dir] = n
+        if n >= self.max_strikes:
+            self._quarantine(event_dir, f"failed {n} times while later folders uploaded; last error: {error}")
+
+    def _note_failure(self, error):
+        self.state["failed"] += 1
+        self.state["last_error"] = error[:300]
+        self.state["last_error_utc"] = datetime.now(timezone.utc).isoformat()
+
+    def _back_off(self):
+        self.backoff_s = min(max(self.backoff_s * 2, BACKOFF_MIN_S), BACKOFF_MAX_S)
+
     def run_once(self):
         """One sweep. Returns True if the spool was drained, False if it stopped
         early (CPU gate, network failure, or stop requested)."""
         pending = [d for d in pending_folders(self.spool) if d not in self.skipped]
         self.write_state(pending)
+        suspect = None   # (folder, error) that failed; judged by the next attempt
         for i, event_dir in enumerate(pending):
             if self.stopping:
                 return False
+            problem = folder_problem(event_dir)
+            if problem:
+                self._quarantine(event_dir, problem)
+                continue
             busy, pct = self.busy_fn()
             self.state.update(gated=busy, cpu_pct=pct)
             if busy:
@@ -132,15 +213,29 @@ class SpoolUploader:
                     print(f"[upload] {event_dir.parent.name}/{event_dir.name}")
                 elif not (event_dir / UPLOADED_MARKER).exists():
                     self.skipped.add(event_dir)
+                self.strikes.pop(event_dir, None)
                 self.backoff_s = 0
-            except Exception as e:  # network / API: back off, keep the folder
-                self.state["failed"] += 1
-                self.state["last_error"] = f"{type(e).__name__}: {e}"[:300]
-                self.state["last_error_utc"] = datetime.now(timezone.utc).isoformat()
-                self.backoff_s = min(max(self.backoff_s * 2, BACKOFF_MIN_S), BACKOFF_MAX_S)
-                print(f"[upload failed, retry in {self.backoff_s}s] {event_dir.name}: {e}")
-                self.write_state(pending[i:])
-                return False
+                if suspect:  # the link works, so the earlier failure was that folder's own
+                    self._strike(*suspect)
+                    suspect = None
+            except Exception as e:
+                error = f"{type(e).__name__}: {e}"
+                self._note_failure(error)
+                if suspect:
+                    # two different folders failed in a row: the network or API is
+                    # down, not the folders - strike neither, back off, retry later
+                    self._back_off()
+                    print(f"[upload failed, retry in {self.backoff_s}s] {event_dir.name}: {e}")
+                    self.write_state([d for d in pending[i:] if d.exists()])
+                    return False
+                print(f"[upload failed] {event_dir.name}: {e} - trying the next folder")
+                suspect = (event_dir, error)
+        if suspect:
+            # the last folder failed with nothing after it to tell a bad folder from a
+            # dead link: back off without a strike (newer events will decide it)
+            self._back_off()
+            self.write_state([d for d in pending_folders(self.spool) if d not in self.skipped])
+            return False
         self.write_state([d for d in pending_folders(self.spool) if d not in self.skipped])
         return True
 
@@ -160,7 +255,7 @@ class SpoolUploader:
             while not self.stopping and time.monotonic() < deadline:
                 self.sleep(0.2)
         print(f"[uploader] stopped: {self.state['uploaded']} uploaded, "
-              f"{self.state['failed']} failures")
+              f"{self.state['failed']} failures, {self.state['quarantined']} moved to *{FAILED_SUFFIX}/")
 
 
 if __name__ == "__main__":

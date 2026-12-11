@@ -42,3 +42,13 @@ scripts/run_pipeline.sh                    # until Ctrl-C (graceful: readers -> 
 - The repo-root `.env` needs `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_BUCKET`, `CAM_IN_USER`/`CAM_IN_PASS` and `CAM_OUT_USER`/`CAM_OUT_PASS`.
 - On the SSD (`/mnt/validation/gatf/`): `video/` holds the continuous ring, pruned oldest-first under 20 GB free. `clips/` holds the event clips, which are never pruned. `events/` is the upload spool. `metrics/` holds the jsonl history. `logs/` holds one log per process.
 - Dashboard metrics need `occupancy_analyzer/supabase/migrations/20261024000100_device_metrics.sql` applied.
+
+## Run on boot (systemd)
+
+On the Jetson, `sudo deploy/jetson/install.sh --headless` installs `gatf-pipeline.service`. The service starts `run_pipeline.sh` at boot, retries every 30 s until preflight passes, and stops in order (`systemctl stop` can take up to 5 min). See [`deploy/jetson/README.md`](deploy/jetson/README.md) for everyday commands, Tailscale remote access, the camera lane check, and the swapped-camera fix (`occupancy_analyzer/tools/reset_lot_data.sql`).
+
+```bash
+systemctl status gatf-pipeline
+journalctl -u gatf-pipeline -f
+sudo systemctl restart gatf-pipeline       # after git pull or a config change
+```

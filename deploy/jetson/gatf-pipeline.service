@@ -1,0 +1,40 @@
+# Template - install with deploy/jetson/install.sh, which fills in @USER@, @REPO@, @MOUNT@.
+#
+# Runs scripts/run_pipeline.sh (both cameras: recorders, plate readers, clipper,
+# spool uploader, metrics) at boot and keeps it running.
+
+[Unit]
+Description=GATF plate pipeline (both cameras)
+Documentation=file://@REPO@/deploy/jetson/README.md
+Wants=network-online.target
+After=network-online.target time-sync.target
+# Never start without the SSD: everything (video, clips, upload spool) lives on it.
+RequiresMountsFor=@MOUNT@
+# Retry forever. After a power cut the PoE cameras boot slower than the Jetson,
+# so the first few preflights fail on "camera not answering ping".
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=@USER@
+WorkingDirectory=@REPO@
+Environment=GATF_MOUNT=@MOUNT@
+Environment=PYTHONUNBUFFERED=1
+# Wait up to 2 min for NTP, so event times are right after a power cut, then start
+# anyway. (Not systemd-time-wait-sync: that blocks forever if LTE is down at boot.)
+ExecStartPre=/bin/sh -c 'for i in $(seq 60); do [ "$(timedatectl show -p NTPSynchronized --value)" = yes ] && exit 0; sleep 2; done; echo "clock not NTP-synchronized after 120 s - starting anyway"; exit 0'
+ExecStart=@REPO@/scripts/run_pipeline.sh
+# SIGTERM goes to run_pipeline.sh only, so its ordered shutdown runs: readers flush
+# open tracks, recorders capture the post-roll, clips are cut, uploads drain.
+# The default (control-group) would SIGTERM every child at once and cut clips short.
+KillMode=mixed
+KillSignal=SIGTERM
+# readers 45 s + post-roll 25 s + recorders 45 s + final clip pass + upload drain 60 s
+TimeoutStopSec=300
+# A failed preflight exits 1 and is retried. A clean stop (systemctl stop, eject.sh)
+# exits 0 and stays stopped. Crashed children are restarted by run_pipeline.sh itself.
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target

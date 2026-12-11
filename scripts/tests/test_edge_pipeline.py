@@ -31,7 +31,9 @@ def make_event(root, camera_dir, name, first, last, camera_id=CAM):
         "camera_id": camera_id, "event_id": name,
         "captured_at_utc": first.isoformat(),
         "first_seen_utc": first.isoformat(), "last_seen_utc": last.isoformat(),
+        "image_filename": "plate.jpg",
     }))
+    (d / "plate.jpg").write_bytes(b"\xff\xd8jpeg")
     return d
 
 
@@ -228,6 +230,69 @@ def test_uploader_remembers_skipped_folders(tmp_path):
     assert len(calls) == 1
 
 
+def test_pending_folders_skips_failed(tmp_path):
+    make_event(tmp_path, f"{CAM}{su.FAILED_SUFFIX}", "20261024T200000Z_plate_track0", T0, T0)
+    assert su.pending_folders(tmp_path) == []
+
+
+def test_uploader_moves_unreadable_folder_aside_at_once(tmp_path):
+    bad = make_event(tmp_path / "events", CAM, "e0", T0, T0)
+    (bad / "event.json").write_text('{"camera_id": "inbound_ca')   # cut off by a power loss
+    good = make_event(tmp_path / "events", CAM, "e1", T0, T0)
+    seen = []
+    up = _uploader(tmp_path, lambda d: seen.append(d.name) or (d / UPLOADED_MARKER).touch() or True)
+    assert up.run_once() is True
+    assert seen == ["e1"] and (good / UPLOADED_MARKER).exists()
+    moved = tmp_path / "events" / f"{CAM}{su.FAILED_SUFFIX}" / "e0"
+    assert moved.is_dir() and not bad.exists()
+    assert "unreadable event.json" in json.loads((moved / su.ERROR_FILE).read_text())["reason"]
+    assert json.loads((tmp_path / "state" / "uploader.json").read_text())["quarantined"] == 1
+
+
+def test_uploader_moves_folder_with_missing_image_aside(tmp_path):
+    bad = make_event(tmp_path / "events", CAM, "e0", T0, T0)
+    (bad / "plate.jpg").unlink()
+    up = _uploader(tmp_path, lambda d: pytest.fail("must not try to upload"))
+    assert up.run_once() is True
+    assert (tmp_path / "events" / f"{CAM}{su.FAILED_SUFFIX}" / "e0").is_dir()
+
+
+def test_uploader_skips_a_bad_folder_then_gives_up_on_it(tmp_path):
+    """A folder the server keeps rejecting must not hold back newer events, and is
+    moved aside after MAX_FOLDER_STRIKES failures that a later success proves are its own."""
+    make_event(tmp_path / "events", CAM, "e00", T0, T0)
+
+    def upload(d):
+        if d.name == "e00":
+            raise ValueError("PGRST204 bad row")
+        (d / UPLOADED_MARKER).touch()
+        return True
+    up = _uploader(tmp_path, upload)
+    for i in range(1, su.MAX_FOLDER_STRIKES + 1):
+        make_event(tmp_path / "events", CAM, f"e{i:02d}", T0, T0)   # a newer event each pass
+        up.run_once()
+        newer = tmp_path / "events" / CAM / f"e{i:02d}"
+        assert (newer / UPLOADED_MARKER).exists()   # never blocked behind e00
+    moved = tmp_path / "events" / f"{CAM}{su.FAILED_SUFFIX}" / "e00"
+    assert moved.is_dir()
+    err = json.loads((moved / su.ERROR_FILE).read_text())
+    assert err["strikes"] == su.MAX_FOLDER_STRIKES and "PGRST204" in err["reason"]
+
+
+def test_uploader_outage_strikes_nothing(tmp_path):
+    for i in range(3):
+        make_event(tmp_path / "events", CAM, f"e{i}", T0, T0)
+
+    def down(d):
+        raise ConnectionError("no route to host")
+    up = _uploader(tmp_path, down)
+    for _ in range(su.MAX_FOLDER_STRIKES * 3):
+        assert up.run_once() is False
+    assert up.strikes == {} and up.backoff_s == su.BACKOFF_MAX_S
+    assert not (tmp_path / "events" / f"{CAM}{su.FAILED_SUFFIX}").exists()
+    assert len(su.pending_folders(tmp_path / "events")) == 3
+
+
 # --- sysmetrics -------------------------------------------------------------------
 
 TEGRA_LINE = ("10-24-2026 16:03:33 RAM 6028/7485MB (lfb 4x4MB) CPU [10%@729,3%@729] "
@@ -350,3 +415,83 @@ def test_tensorrt_detector_matches_cpu():
         for x, y in zip(a, b):
             bx, by = x.bounding_box, y.bounding_box
             assert max(abs(bx.x1 - by.x1), abs(bx.y1 - by.y1), abs(bx.x2 - by.x2), abs(bx.y2 - by.y2)) <= 2
+
+
+# --- ssd retention ------------------------------------------------------------------
+
+def test_ssd_retention_deletes_only_what_is_old_and_safe(tmp_path):
+    from scripts.video import ssd_retention as ret
+    gatf = tmp_path / "gatf"
+    ev = gatf / "events"
+    now = datetime(2026, 11, 22, 12, 0, tzinfo=timezone.utc)
+    old, new = "20261101T120000000000Z_plate_track1", "20261120T120000000000Z_plate_track2"
+
+    old_up = make_event(ev, CAM, old, T0, T0)
+    (old_up / UPLOADED_MARKER).touch()
+    old_waiting = make_event(ev, "outbound_cam_01", old, T0, T0)          # never uploaded
+    new_up = make_event(ev, CAM, new, T0, T0)
+    (new_up / UPLOADED_MARKER).touch()
+    old_rej = make_event(ev, f"{CAM}_rejected", "20261001T120000000000Z_plate_track3", T0, T0)
+    new_rej = make_event(ev, f"{CAM}_rejected", old, T0, T0)              # 21 days < 30
+    failed = make_event(ev, f"{CAM}_failed", "20260901T120000000000Z_plate_track4", T0, T0)
+
+    for day, name in (("2026-11-01", old), ("2026-11-20", new)):
+        clip = gatf / "clips" / CAM / day / f"{name}.mp4"
+        clip.parent.mkdir(parents=True)
+        clip.write_bytes(b"x" * 100)
+    (gatf / "metrics").mkdir(parents=True)
+    (gatf / "metrics" / "metrics-2026-10-01.jsonl").write_text("{}\n")
+    (gatf / "metrics" / "metrics-2026-11-21.jsonl").write_text("{}\n")
+
+    dry = ret.prune(gatf, dry_run=True, now=now)
+    assert dry["clips"]["count"] == 1 and old_up.exists()                 # dry run deletes nothing
+
+    res = ret.prune(gatf, now=now)
+    assert {k: v["count"] for k, v in res.items()} == {"clips": 1, "events": 1, "rejected": 1, "metrics": 1}
+    assert not old_up.exists() and new_up.exists()
+    assert old_waiting.exists()          # not uploaded: kept however old
+    assert not old_rej.exists() and new_rej.exists()
+    assert failed.exists()               # set aside for a person: never auto-deleted
+    assert not (gatf / "clips" / CAM / "2026-11-01").exists()             # emptied day dir removed
+    assert (gatf / "clips" / CAM / "2026-11-20" / f"{new}.mp4").exists()
+    assert [f.name for f in (gatf / "metrics").iterdir()] == ["metrics-2026-11-21.jsonl"]
+
+
+# --- plate reader: per-track crop buffer ---------------------------------------------
+
+def _fake_reading(rng, i):
+    text = rng.choice(["ABC1234", "A8C1234", "ABC123", "ABC1Z34", "", "AB_1234", "8BC1234", "abc1234"])
+    conf = rng.choice([None, round(rng.random(), 2), 0.5, 0.5])   # repeats exercise ties
+    return {"frame_index": i, "text": text, "confidence": conf, "confidence_per_char": None,
+            "detection_confidence": rng.choice([0.4, 0.6, 0.6, round(rng.random(), 2)]),
+            "bounding_box": {}, "captured_at_utc": None, "crop": object()}
+
+
+def test_track_buffer_keeps_the_same_event_image_with_few_crops():
+    import copy
+    import random
+    por = _reader_module()
+    rng = random.Random(1234)
+    for trial in range(3000):
+        full = [_fake_reading(rng, i) for i in range(rng.randint(1, 60))]
+        buf = por.TrackBuffer()
+        for r in copy.copy(full):
+            buf.append(dict(r))
+        want = por.best_reading(full)
+        got = por.best_reading(buf.readings)
+        assert got["representative"]["frame_index"] == want["representative"]["frame_index"], trial
+        assert got["representative"]["crop"] is not None, trial
+        assert {k: v for k, v in got.items() if k != "representative"} == \
+               {k: v for k, v in want.items() if k != "representative"}, trial
+
+
+def test_track_buffer_crops_stay_bounded_for_a_plate_that_never_leaves():
+    import random
+    por = _reader_module()
+    rng = random.Random(7)
+    buf = por.TrackBuffer()
+    for i in range(20_000):   # ~50 min at 6.5 fps
+        buf.append(_fake_reading(rng, i))
+    held = sum(r["crop"] is not None for r in buf.readings)
+    clean_texts = {"ABC1234", "A8C1234", "ABC123", "ABC1Z34", "8BC1234"}
+    assert len(buf) == 20_000 and held <= len(clean_texts) + 1

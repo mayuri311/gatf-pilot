@@ -4,6 +4,7 @@
 #   per camera : recorder (10 s segments -> SSD)  +  plate reader (events -> SSD spool)
 #   once       : clipper (±10 s clip per event)   +  spool uploader (-> Supabase)
 #                + sysmetrics (CPU/GPU/net/SSD -> SSD + heartbeats)
+#                + ssd_retention (hourly: old clips, uploaded events, rejected, metrics)
 #
 # Every child is supervised: if one dies it's restarted with backoff, the rest
 # keep running. Ctrl-C / SIGTERM shuts down in order, so nothing is cut short:
@@ -289,6 +290,7 @@ shutdown() {
         done
         stop_child uploader
     fi
+    stop_child retention
     stop_child metrics
     rm -f "$LOGS/pipeline.pid"
     summary
@@ -318,6 +320,7 @@ done
 add_child clipper "$PY" -m scripts.video.clipper
 [[ $UPLOAD -eq 1 ]] && add_child uploader nice -n 10 ionice -c3 "$PY" scripts/spool_uploader.py --spool "$SPOOL"
 add_child metrics "$PY" scripts/sysmetrics.py --gatf "$GATF" --camera-iface "$CAM_IFACE"
+add_child retention nice -n 10 ionice -c3 "$PY" -m scripts.video.ssd_retention
 
 trap 'shutdown' INT TERM
 echo

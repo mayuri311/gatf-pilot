@@ -257,6 +257,59 @@ def best_reading(readings):
     }
 
 
+def _ocr_conf(reading):
+    return reading["confidence"] or 0.0
+
+
+class TrackBuffer:
+    """One track's per-frame readings, holding a plate crop only on the frames
+    that best_reading() could still pick as the event image.
+
+    Text and confidence are kept for every frame (the vote needs them), but a crop
+    is an image copy, and a plate that stays in view - a car stopped at the gate -
+    added one per frame without limit. best_reading() picks its representative as
+    the most confident read of one text (the consensus, or the most confident read
+    of the modal length), or, with no clean read at all, the read with the highest
+    detection confidence. So only these frames can ever be chosen:
+      - per distinct clean text, the first read with the highest OCR confidence;
+      - overall, the first read with the highest detection confidence.
+    "First" matches max(), which keeps the earliest of equal values, so the saved
+    plate.jpg is exactly the one it was before. Every other frame's crop is
+    dropped as soon as it can no longer win."""
+
+    def __init__(self):
+        self.readings = []
+        self._best_by_text = {}   # normalized clean text -> index of its best read
+        self._best_by_det = None  # index of the best detection overall
+
+    def _holders(self):
+        held = set(self._best_by_text.values())
+        if self._best_by_det is not None:
+            held.add(self._best_by_det)
+        return held
+
+    def append(self, reading):
+        i = len(self.readings)
+        self.readings.append(reading)
+        before = self._holders()
+        if is_clean_read(reading["text"]):
+            key = normalize_read(reading["text"])
+            j = self._best_by_text.get(key)
+            if j is None or _ocr_conf(reading) > _ocr_conf(self.readings[j]):
+                self._best_by_text[key] = i
+        if (self._best_by_det is None or reading["detection_confidence"]
+                > self.readings[self._best_by_det]["detection_confidence"]):
+            self._best_by_det = i
+        after = self._holders()
+        for j in before - after:
+            self.readings[j]["crop"] = None
+        if i not in after:
+            reading["crop"] = None
+
+    def __len__(self):
+        return len(self.readings)
+
+
 def trigger_event(events_dir, rejected_dir, track_id, readings, source,
                    min_plate_chars=DEFAULT_MIN_PLATE_CHARS,
                    camera_id=None, device_id=None):
@@ -291,8 +344,15 @@ def trigger_event(events_dir, rejected_dir, track_id, readings, source,
         rejection_reason=reason,
     )
 
-    with open(event_dir / "event.json", "w") as f:
+    # Written last and atomically: the uploader and clipper treat a folder as
+    # ready once event.json exists, and a power cut mid-write must leave either
+    # no event.json or a whole one - never a truncated file.
+    tmp = event_dir / "event.json.tmp"
+    with open(tmp, "w") as f:
         json.dump(payload, f, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, event_dir / "event.json")
 
     if ok:
         print(f"[event] track#{track_id} plate='{consensus['plate_text']}' "
@@ -495,7 +555,7 @@ def run(source, events_dir="events", conf=0.4, show=True,
         raise RuntimeError(f"Could not open source: {safe_source}")
 
     grabber = None
-    track_buffers = defaultdict(list)
+    track_buffers = defaultdict(TrackBuffer)
     finalized = []
     counts = {"accepted": 0, "rejected": 0}
     frame_index = -1
@@ -569,7 +629,7 @@ def run(source, events_dir="events", conf=0.4, show=True,
             # our buffer that's in neither has just aged out - finalize it.
             alive_ids = {t.track_id for t in tracker.tracked_stracks} | {t.track_id for t in tracker.lost_stracks}
             for tid in [tid for tid in track_buffers if tid not in alive_ids]:
-                _finalize(tid, track_buffers.pop(tid))
+                _finalize(tid, track_buffers.pop(tid).readings)
 
             if show:
                 draw_plate_boxes(frame, plate_results, tracked_rows)
@@ -592,8 +652,8 @@ def run(source, events_dir="events", conf=0.4, show=True,
     cv2.destroyAllWindows()
 
     # video ended with tracks still open (tracked or lost-but-not-removed) - flush them too
-    for tid, readings in list(track_buffers.items()):
-        _finalize(tid, readings)
+    for tid, buf in list(track_buffers.items()):
+        _finalize(tid, buf.readings)
 
     warn_possible_fragmentation(finalized)
     print(f"\n{counts['accepted']} plates registered -> {events_dir}")

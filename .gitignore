@@ -1,6 +1,16 @@
 .env
 .venv/
 .camera_config
-scripts/video/recorder.config.json
+.DS_Store
 __pycache__/
+events_rejected/
+
+# video recorder: local config holds the drive UUID + camera IP
+scripts/video/recorder.config.json
+# raw captures stay on the external SSD, never in git
 camera_captures/
+*.mp4
+
+# local virtualenv and downloaded model weights
+inductiverobo/
+yolov8n.pt
